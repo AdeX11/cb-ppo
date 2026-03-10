@@ -381,6 +381,9 @@ if __name__ == "__main__":
     parser.add_argument('--model_ensembles', type=int, default=5)
     parser.add_argument('--num_samples', type=int, default=500)
     parser.add_argument('--num_queries', type=int, default=1)
+    parser.add_argument('--bottleneck_type', type=str, default='standard', choices=['standard', 'lane'])
+    parser.add_argument('--lane_emb_size', type=int, default=16)
+    parser.add_argument('--lane_non_concept_dim', type=int, default=64)
 
     args = parser.parse_args()
 
@@ -407,6 +410,9 @@ if __name__ == "__main__":
         "gpt4o": False,
         "hashing": True,
         "concept_version": 3 if args.game == 'DynamicObstacles' else 1,
+        "bottleneck_type": args.bottleneck_type,
+        "lane_emb_size": args.lane_emb_size,
+        "lane_non_concept_dim": args.lane_non_concept_dim,
     }
 
     num_samples = args.num_samples
@@ -482,6 +488,9 @@ if __name__ == "__main__":
     if config["concept_version"] > 1:
         ver = config["concept_version"]
         config["run_name"] += f"-v{ver}_concept"
+
+    if config["bottleneck_type"] == "lane":
+        config["run_name"] += f"-lane(e{config['lane_emb_size']},n{config['lane_non_concept_dim']})"
 
     ROWS = int(160)
     COLS = int(160)
@@ -588,9 +597,12 @@ if __name__ == "__main__":
             "task_types": non_vectorized_env.task_types,
             "num_classes": non_vectorized_env.num_classes,
             "concept_names": non_vectorized_env.concept_names,
-            "share_features_extractor": config["share_features_extractor"], 
+            "share_features_extractor": config["share_features_extractor"],
             "net_arch": dict(pi=[64, 64], vf=[64, 64]) if config["share_features_extractor"]==True else dict(pi=[64, 64], vf=[]), # after the concept layer
             "focal_loss": False,
+            "bottleneck_type": config["bottleneck_type"],
+            "lane_emb_size": config["lane_emb_size"],
+            "lane_non_concept_dim": config["lane_non_concept_dim"],
         },
         concept_loss_type=config["concept_loss_type"],
         con_coef=config["con_coef"],

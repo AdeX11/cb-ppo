@@ -30,6 +30,7 @@ from stable_baselines3.common.torch_layers import (
     NatureCNN,
     create_mlp,
     FlexibleMultiTaskNetwork,
+    ConceptLaneBottleneck,
 )
 from stable_baselines3.common.type_aliases import PyTorchObs, Schedule
 from stable_baselines3.common.utils import get_device, is_vectorized_observation, obs_as_tensor
@@ -480,11 +481,14 @@ class ActorCriticPolicy(BasePolicy):
         optimizer_class: Type[th.optim.Optimizer] = th.optim.Adam,
         optimizer_kwargs: Optional[Dict[str, Any]] = None,
         concept_dim: Optional[int] = None,
-        task_types: List[str] = None, 
+        task_types: List[str] = None,
         num_classes: List[Optional[int]] = None,
         concept_names: List[str] = None,
         focal_loss: bool = False,
         use_embedding = False,
+        bottleneck_type: str = 'standard',  # 'standard' | 'lane'
+        lane_emb_size: int = 16,
+        lane_non_concept_dim: int = 64,
     ):
         if optimizer_kwargs is None:
             optimizer_kwargs = {}
@@ -508,6 +512,10 @@ class ActorCriticPolicy(BasePolicy):
             focal_loss=focal_loss,
             use_embedding=use_embedding,
         )
+
+        self.bottleneck_type     = bottleneck_type
+        self.lane_emb_size       = lane_emb_size
+        self.lane_non_concept_dim = lane_non_concept_dim
 
         if isinstance(net_arch, list) and len(net_arch) > 0 and isinstance(net_arch[0], dict):
             warnings.warn(
@@ -622,7 +630,15 @@ class ActorCriticPolicy(BasePolicy):
         """
 
         # self.concept_net = nn.Linear(latent_dim_pi, self.concept_dim) # no activation function
-        self.concept_net = FlexibleMultiTaskNetwork(self.features_dim, self.task_types, self.num_classes, self.focal_loss)
+        if getattr(self, 'bottleneck_type', 'standard') == 'lane':
+            self.concept_net = ConceptLaneBottleneck(
+                self.features_dim, self.task_types, self.num_classes, self.focal_loss,
+                emb_size=self.lane_emb_size, non_concept_dim=self.lane_non_concept_dim,
+            )
+            # Override concept_dim so mlp_extractor gets the correct input size
+            self.concept_dim = self.concept_net.output_dim
+        else:
+            self.concept_net = FlexibleMultiTaskNetwork(self.features_dim, self.task_types, self.num_classes, self.focal_loss)
 
         self._build_mlp_extractor() # concept_dim -> 64
         latent_dim_pi = self.mlp_extractor.latent_dim_pi

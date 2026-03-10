@@ -128,6 +128,119 @@ class FlexibleMultiTaskNetwork(nn.Module):
             metrics.append(float(metric))
         return metrics
 
+
+class ConceptLaneBottleneck(nn.Module):
+    """
+    Competing concept bottleneck that uses parallel weighted-embedding "lanes".
+
+    For each concept c with K_c classes:
+      - context_generator : features → [K_c * emb_size]  (embedding bank)
+      - prob_generator    : features → [K_c]              (logits → softmax → gates)
+      - output            : Σ_k gate_k * emb_bank_k  →  [emb_size]
+
+    Plus one non-concept lane:
+      - non_concept_gen   : features → [non_concept_dim]
+
+    Total output: [batch, n_concepts * emb_size + non_concept_dim]
+    This richer representation replaces the argmax integers of FlexibleMultiTaskNetwork.
+
+    External interface matches FlexibleMultiTaskNetwork so it can be swapped in
+    without changing ppo.py:  forward / get_logits / compute_loss / compute_metric /
+    compute_all_metrics.
+    """
+
+    def __init__(
+        self,
+        latent_dim: int,
+        task_types: List[str],
+        num_classes: List[int],
+        focal_loss: bool = False,
+        emb_size: int = 16,
+        non_concept_dim: int = 64,
+    ):
+        super().__init__()
+        self.task_types      = task_types
+        self.num_classes     = num_classes
+        self.focal_loss      = focal_loss
+        self.emb_size        = emb_size
+        self.non_concept_dim = non_concept_dim
+        self.n_concepts      = len(task_types)
+        self.output_dim      = self.n_concepts * emb_size + non_concept_dim
+
+        # One context generator and one probability generator per concept lane
+        self.context_generators = nn.ModuleList([
+            nn.Linear(latent_dim, K * emb_size) for K in num_classes
+        ])
+        self.prob_generators = nn.ModuleList([
+            nn.Linear(latent_dim, K) for K in num_classes
+        ])
+
+        # Background / non-concept lane
+        self.non_concept_gen = nn.Linear(latent_dim, non_concept_dim)
+
+        # Cached logits from last forward() — used by compute_metric
+        self._cached_logits: Optional[List[th.Tensor]] = None
+
+    def forward(self, h: th.Tensor) -> th.Tensor:
+        """
+        h: [B, latent_dim]
+        returns: [B, n_concepts * emb_size + non_concept_dim]
+        """
+        B = h.shape[0]
+        concept_features: list = []
+        logits_list: list = []
+
+        for K, ctx_gen, prob_gen in zip(
+            self.num_classes, self.context_generators, self.prob_generators
+        ):
+            emb_bank = ctx_gen(h).view(B, K, self.emb_size)        # [B, K, E]
+            logits   = prob_gen(h)                                   # [B, K]
+            probs    = F.softmax(logits, dim=-1).unsqueeze(-1)       # [B, K, 1]
+            weighted = (emb_bank * probs).sum(dim=1)                 # [B, E]
+            concept_features.append(weighted)
+            logits_list.append(logits)
+
+        non_concept = self.non_concept_gen(h)                        # [B, non_concept_dim]
+
+        self._cached_logits = logits_list
+        return th.cat(concept_features + [non_concept], dim=-1)
+
+    def get_logits(self, h: th.Tensor) -> List[th.Tensor]:
+        """Returns raw per-concept logits (list of [B, K_c])."""
+        self.forward(h)  # populates _cached_logits
+        return self._cached_logits
+
+    def compute_loss(self, logits: List[th.Tensor], ground_truth: th.Tensor) -> th.Tensor:
+        """Same signature as FlexibleMultiTaskNetwork.compute_loss."""
+        ce = nn.CrossEntropyLoss() if not self.focal_loss else FocalLoss(alpha=0.25, gamma=2.0)
+        losses = []
+        for idx, (logits_c, task_type) in enumerate(zip(logits, self.task_types)):
+            truth = ground_truth[:, idx]
+            if task_type == 'classification':
+                losses.append(ce(logits_c, truth.long()))
+            elif task_type == 'regression':
+                losses.append(F.mse_loss(logits_c.squeeze(-1), truth.float()))
+        return sum(losses) / len(losses)
+
+    def compute_metric(self, preds: th.Tensor, ground_truth: th.Tensor) -> float:
+        """Average per-concept accuracy. Uses cached logits from last forward()."""
+        metrics = self.compute_all_metrics(preds, ground_truth)
+        return sum(metrics) / len(metrics) if metrics else 0.0
+
+    def compute_all_metrics(self, preds: th.Tensor, ground_truth: th.Tensor) -> List[float]:
+        """Per-concept accuracy list. Uses cached logits from last forward()."""
+        if self._cached_logits is None:
+            return [0.0] * self.n_concepts
+        metrics = []
+        for idx, (logits_c, task_type) in enumerate(zip(self._cached_logits, self.task_types)):
+            truth = ground_truth[:, idx]
+            if task_type == 'classification':
+                metric = (logits_c.argmax(dim=1).float() == truth).float().mean()
+            elif task_type == 'regression':
+                metric = F.mse_loss(logits_c.squeeze(-1), truth.float())
+            metrics.append(float(metric))
+        return metrics
+
 class BaseFeaturesExtractor(nn.Module):
     """
     Base class that represents a features extractor.
